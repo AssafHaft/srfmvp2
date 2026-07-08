@@ -1,5 +1,5 @@
 {
-  "fit": "contain",
+  "fit": "cover",
   "reloadHours": 12,
   "videos": [
     "videos/Tudor1.mp4",
