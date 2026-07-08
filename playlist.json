@@ -1,0 +1,12 @@
+{
+  "fit": "contain",
+  "reloadHours": 12,
+  "videos": [
+    "videos/Tudor1.mp4",
+    "videos/Tudor2.mp4",
+    "videos/Tudor3.mp4",
+    "videos/Tudor4.mp4",
+    "videos/Tudor5.mp4",
+    "videos/Tudor6.mp4"
+  ]
+}

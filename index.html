@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SRF Player</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Minimal, static CSS. No animations/transitions: weak TV GPUs stutter on them. */
+  html, body {
+    margin: 0; padding: 0;
+    width: 100%; height: 100%;
+    background: #000;
+    overflow: hidden;
+    cursor: none;
+  }
+  .vid {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    object-fit: contain;   /* overridden by playlist.json "fit" */
+    background: #000;
+    opacity: 0;
+    z-index: 1;
+  }
+  .vid.active {
+    opacity: 1;
+    z-index: 2;
+  }
+  #status {
+    position: absolute;
+    left: 2%; bottom: 2%;
+    z-index: 3;
+    font: 16px/1.4 sans-serif;
+    color: #888;
+    background: rgba(0,0,0,0.6);
+    padding: 6px 12px;
+    border-radius: 4px;
+    display: none;
+  }
+</style>
+</head>
+<body>
+
+<!-- Two video elements, created once, recycled forever. No DOM is ever added or removed. -->
+<video id="v0" class="vid active" muted autoplay playsinline webkit-playsinline preload="auto"></video>
+<video id="v1" class="vid" muted playsinline webkit-playsinline preload="auto"></video>
+<div id="status">Loading&hellip;</div>
+
+<script>
+/* SRF MVP2 — infinite playlist looper for Smart TV stock browsers (Samsung Tizen).
+ *
+ * Design constraints, in order:
+ *   1. Never crash, never stall permanently: every failure path ends in
+ *      "skip forward" or "reload page", both of which self-heal.
+ *   2. Flat memory over 12+ h: two recycled <video> elements, zero DOM churn,
+ *      buffers explicitly released (removeAttribute('src') + load()),
+ *      one watchdog interval, no closures accumulating per cycle.
+ *   3. ES5 only. No fetch/Promise/arrow/let/const/template literals —
+ *      older Tizen browsers ship Chromium 47-era engines.
+ */
+(function () {
+  'use strict';
+
+  // ---------- state ----------
+  var videos = [];            // playlist URLs
+  var fit = 'contain';        // or 'cover'
+  var reloadHours = 12;       // scheduled memory-reset reload; 0 = never
+  var idx = 0;                // index of the video currently PLAYING
+  var standbyIdx = -1;        // index actually loaded into standby (-1 = none)
+  var active, standby;        // the two <video> elements
+  var swapping = false;       // re-entrancy guard for 'ended'
+  var failStreak = 0;         // consecutive videos that failed to play
+  var bootMs = now();
+  var preloadTimer = 0;       // pending deferred-preload timeout id
+  var statusTimer = 0;
+
+  var el0 = document.getElementById('v0');
+  var el1 = document.getElementById('v1');
+  var statusEl = document.getElementById('status');
+  active = el0;
+  standby = el1;
+
+  function now() { return new Date().getTime(); }
+
+  // ---------- status overlay ----------
+  function showStatus(msg, autoHideMs) {
+    statusEl.innerHTML = '';
+    statusEl.appendChild(document.createTextNode(msg));
+    statusEl.style.display = 'block';
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = 0; }
+    if (autoHideMs) {
+      statusTimer = setTimeout(function () { statusEl.style.display = 'none'; }, autoHideMs);
+    }
+  }
+  function hideStatus() {
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = 0; }
+    statusEl.style.display = 'none';
+  }
+
+  // ---------- playlist loading (XHR, retry forever) ----------
+  function loadPlaylist(attempt) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', 'playlist.json?_=' + now(), true);
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      var ok = false;
+      if (xhr.status === 200 || xhr.status === 0) {
+        try {
+          var data = JSON.parse(xhr.responseText);
+          if (Object.prototype.toString.call(data) === '[object Array]') {
+            videos = data;
+          } else if (data && data.videos) {
+            videos = data.videos;
+            if (data.fit === 'cover' || data.fit === 'contain') fit = data.fit;
+            if (typeof data.reloadHours === 'number' && data.reloadHours >= 0) {
+              reloadHours = data.reloadHours;
+            }
+          }
+          ok = videos && videos.length > 0;
+        } catch (e) { ok = false; }
+      }
+      if (ok) {
+        start();
+      } else {
+        showStatus('Playlist unavailable, retrying… (' + attempt + ')');
+        setTimeout(function () { loadPlaylist(attempt + 1); }, Math.min(5000 * attempt, 30000));
+      }
+    };
+    try { xhr.send(); } catch (e) {
+      setTimeout(function () { loadPlaylist(attempt + 1); }, 5000);
+    }
+  }
+
+  // ---------- buffer hygiene ----------
+  // The canonical way to make the media engine drop its decoder + buffers.
+  function releaseBuffer(v) {
+    try { v.pause(); } catch (e) {}
+    v.removeAttribute('src');
+    try { v.load(); } catch (e) {}
+  }
+
+  function setSource(v, i) {
+    v.src = videos[i % videos.length];
+    try { v.load(); } catch (e) {}
+  }
+
+  function safePlay(v) {
+    try {
+      var p = v.play();
+      if (p && p['catch']) {
+        p['catch'](function () { /* autoplay veto handled by resume handlers */ });
+      }
+    } catch (e) {}
+  }
+
+  // ---------- startup ----------
+  function start() {
+    hideStatus();
+    if (fit !== 'contain') {
+      el0.style.objectFit = fit;
+      el1.style.objectFit = fit;
+    }
+
+    // Single video: native loop on one element, second element stays inert.
+    if (videos.length === 1) {
+      active.loop = true;
+      setSource(active, 0);
+      safePlay(active);
+      startWatchdog();
+      return;
+    }
+
+    setSource(active, 0);
+    safePlay(active);
+    schedulePreload();
+    startWatchdog();
+  }
+
+  function preloadStandby() {
+    releaseBuffer(standby);
+    setSource(standby, idx + 1);
+    standbyIdx = (idx + 1) % videos.length;
+  }
+
+  // Defer standby preload a few seconds so the active video's own startup
+  // (network + decoder spin-up) is not competing for the TV's limited I/O.
+  function schedulePreload() {
+    if (preloadTimer) clearTimeout(preloadTimer);
+    preloadTimer = setTimeout(function () {
+      preloadTimer = 0;
+      preloadStandby();
+    }, 3000);
+  }
+
+  // ---------- the swap ----------
+  function onEnded(ev) {
+    var v = ev.target || ev.srcElement;
+    if (v !== active || swapping || videos.length < 2) return;
+    swapping = true;
+
+    // Scheduled memory-reset reload happens only at a video boundary,
+    // so it is never visible mid-clip.
+    if (reloadHours > 0 && (now() - bootMs) > reloadHours * 3600000) {
+      try { window.location.reload(); } catch (e) {}
+      return;
+    }
+
+    if (preloadTimer) { clearTimeout(preloadTimer); preloadTimer = 0; }
+    idx = (idx + 1) % videos.length;
+
+    // Swap roles. Standby was normally preloaded 3 s into the previous clip.
+    var old = active;
+    active = standby;
+    standby = old;
+
+    // Safety net: if the preload never happened (clip shorter than the
+    // preload delay, or a slow network released/errored it), load now.
+    if (standbyIdx !== idx || !active.getAttribute('src')) {
+      releaseBuffer(active);
+      setSource(active, idx);
+    }
+    standbyIdx = -1;
+
+    safePlay(active);
+    active.className = 'vid active';
+    standby.className = 'vid';
+
+    // Recycle the old element: free its buffer now, preload the *next* clip
+    // shortly after the new active has settled.
+    schedulePreload();
+
+    swapping = false;
+  }
+
+  // ---------- error handling ----------
+  function onError(ev) {
+    var v = ev.target || ev.srcElement;
+    if (v !== active) {
+      // Standby failed to preload: retry that slot shortly; if it fails
+      // again at swap time, the active-error path below will skip it.
+      setTimeout(function () {
+        if (v === standby && videos.length > 1) preloadStandby();
+      }, 4000);
+      return;
+    }
+    failStreak++;
+    if (failStreak >= Math.max(videos.length, 3)) {
+      // Every clip is failing — likely network/host issue. Full reset.
+      showStatus('Playback failing, restarting…');
+      setTimeout(function () { try { window.location.reload(); } catch (e) {} }, 8000);
+      return;
+    }
+    showStatus('Skipping unplayable video…', 4000);
+    setTimeout(skipForward, 1500);
+  }
+
+  function skipForward() {
+    idx = (idx + 1) % videos.length;
+    releaseBuffer(active);
+    setSource(active, idx);
+    safePlay(active);
+    schedulePreload();
+  }
+
+  // Reset failure streak once anything actually plays.
+  function onPlaying(ev) {
+    var v = ev.target || ev.srcElement;
+    if (v === active) { failStreak = 0; hideStatus(); }
+  }
+
+  // ---------- watchdog ----------
+  // One interval for the life of the page. Detects a frozen active video
+  // (no currentTime progress) and escalates: nudge play -> reload src -> skip.
+  var wdLastTime = -1;
+  var wdStalls = 0;
+  var wdStage = 0;
+
+  function startWatchdog() {
+    setInterval(function () {
+      var t;
+      try { t = active.currentTime; } catch (e) { t = -1; }
+      var progressing = (t !== wdLastTime) && !active.paused && !active.ended;
+      if (t === wdLastTime && !active.ended) {
+        wdStalls++;
+      } else {
+        wdStalls = 0;
+        wdStage = 0;
+      }
+      wdLastTime = t;
+
+      if (wdStalls >= 3) {        // ~15 s frozen
+        wdStalls = 0;
+        wdStage++;
+        if (wdStage === 1) {
+          safePlay(active);       // gentlest: autoplay veto / paused state
+        } else if (wdStage === 2) {
+          var pos = t;            // reload the same source, roughly resume
+          var src = active.currentSrc || active.src;
+          if (src) {
+            releaseBuffer(active);
+            active.src = src;
+            try { active.load(); } catch (e) {}
+            safePlay(active);
+            try { if (pos > 1) active.currentTime = pos; } catch (e) {}
+          } else {
+            setSource(active, idx);
+            safePlay(active);
+          }
+        } else {
+          wdStage = 0;
+          if (videos.length > 1) {
+            skipForward();        // give up on this clip
+          } else {
+            releaseBuffer(active);
+            setSource(active, idx);
+            safePlay(active);
+          }
+        }
+      }
+
+      // Belt-and-braces for a missed 'ended' event (seen on some TV engines):
+      if (!progressing && active.ended && videos.length > 1 && !swapping) {
+        onEnded({ target: active });
+      }
+    }, 5000);
+  }
+
+  // ---------- resume hooks ----------
+  // If autoplay was vetoed or the TV suspended the page, any remote-control
+  // key or visibility return nudges playback.
+  function nudge() { safePlay(active); }
+  document.addEventListener('keydown', function (ev) {
+    var k = ev.keyCode;
+    if (k === 39) {               // Right arrow: manual skip (testing aid)
+      if (videos.length > 1) skipForward();
+      return;
+    }
+    nudge();
+  }, false);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) nudge();
+  }, false);
+
+  // ---------- wire up ----------
+  el0.addEventListener('ended', onEnded, false);
+  el1.addEventListener('ended', onEnded, false);
+  el0.addEventListener('error', onError, false);
+  el1.addEventListener('error', onError, false);
+  el0.addEventListener('playing', onPlaying, false);
+  el1.addEventListener('playing', onPlaying, false);
+
+  loadPlaylist(1);
+}());
+</script>
+</body>
+</html>
