@@ -2,11 +2,19 @@
   "fit": "cover",
   "reloadHours": 12,
   "videos": [
-    "videos/Tudor1.mp4",
-    "videos/Tudor2.mp4",
-    "videos/Tudor3.mp4",
-    "videos/Tudor4.mp4",
-    "videos/Tudor5.mp4",
-    "videos/Tudor6.mp4"
+    "videos/01_TUDOR_Pelagos.mp4",
+    "videos/02_Lookout_03.mp4",
+    "videos/03_Pro Session.mp4",
+    "videos/04_Hapoalim_01.mp4",
+    "videos/05_Reliance_2.0.mp4",
+    "videos/06_Lookout_01.mp4",
+    "videos/07_Begginer Session.mp4",
+    "videos/08_Surf Session.mp4",
+    "videos/09_Hapoalim_02.mp4",
+    "videos/10_Wellness.mp4",
+    "videos/11_Lookout_02.mp4",
+    "videos/12_Changan.mp4",
+    "videos/13_Opening Event Video.mp4",
+    "videos/14_Yoga Course 19 06.mp4"
   ]
 }
